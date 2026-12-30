@@ -473,6 +473,7 @@ The plugin offers extensive options organized into the following tabs.
 | **Assets lookback days**| How many days back to look for recent assets. | `7` |
 | **Default assets view** | Choose between `list` or `grid` view. | `grid` |
 | **Hidden asset file types**| Comma-separated list of file extensions to hide (e.g., `base,canvas`). | `base,canvas` |
+| **Exclude folders from Assets tab** | Folder paths whose assets should not appear in the Assets tab. Subfolders are also excluded. | `[]` |
 | **Show indicator for unused assets**| Shows an icon next to assets not linked from any note. | `true` |
 
 ### Tasks Tab

@@ -2091,6 +2091,13 @@ export class PeriodSettingsTab extends PluginSettingTab {
                     await this.saveAndUpdate();
                 }));
 
+        this.createIgnoredFolderList(
+            containerEl,
+            "Exclude folders from Assets tab",
+            "Assets in these folders and their subfolders will not appear in the Assets tab.",
+            'assetTabIgnoreFolders'
+        );
+
         new Setting(containerEl).setName("Show indicator for unused assets").setDesc("An icon will appear next to assets that are not linked or embedded in any note, allowing for easier detection to delete.").addToggle(toggle => toggle.setValue(this.plugin.settings.showUnusedAssetsIndicator).onChange(async (value) => { this.plugin.settings.showUnusedAssetsIndicator = value; await this.saveAndUpdate(); }));
 
     }

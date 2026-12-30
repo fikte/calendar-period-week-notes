@@ -136,6 +136,7 @@ export const DEFAULT_SETTINGS = {
     
     //Assets 
     hiddenAssetTypes: "base,canvas",
+    assetTabIgnoreFolders: [],
     showUnusedAssetsIndicator: true,
     assetsOpenAction: "new-tab",
 

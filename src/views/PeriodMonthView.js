@@ -140,6 +140,9 @@ export class PeriodMonthView extends ItemView {
         this.themeObserver = null;
         this.lastKnownToday = new Date();
         this.scratchpadFrontmatter = '';
+        this.scratchpadRevision = 0;
+        this.pendingScratchpadSave = null;
+        this.scratchpadWrite = null;
 
         this.isAlertSnoozed = false;
         this.snoozedAlertsTimestamp = null;
@@ -3652,8 +3655,6 @@ export class PeriodMonthView extends ItemView {
                     this.noteTextarea.classList.add('is-editing-mobile');
                 });
 
-                // Note: The blur handler for saving is already added above
-                // This handler is ONLY for calendar expand logic
                 this.noteTextarea.addEventListener('blur', (e) => {
                     // If focus moves to the collapse button, don't auto-expand the calendar
                     if (e.relatedTarget === this.collapseBtn) {
@@ -3687,6 +3688,8 @@ export class PeriodMonthView extends ItemView {
 
             // Set the textarea value from the pre-processed body content
             this.noteTextarea.value = this.noteText;
+            this.noteTextarea.disabled = this.scratchpadPath !== this.plugin.settings.fixedNoteFile;
+            if (this.noteTextarea.disabled) this.noteTextarea.placeholder = 'Waiting for scratchpad to load…';
 
             if (wasFocused) {
                 this.noteTextarea.focus();
@@ -3695,29 +3698,14 @@ export class PeriodMonthView extends ItemView {
             this.updateScratchpadHighlights();
             this.updateScratchpadSearchCount();
 
-            // Save content on input.
-            this.noteTextarea.addEventListener('input', () => {
-                this.noteText = this.noteTextarea.value;
+            const editor = this.noteTextarea;
+            editor.addEventListener('input', () => {
+                if (editor !== this.noteTextarea) return;
+                this.queueScratchpadSave(editor.value);
                 this.updateScratchpadSearchCount();
                 this.updateScratchpadHighlights();
             });
-
-            // Save behavior: desktop saves on input, mobile saves on blur
-            if (this.app.isMobile) {
-                // Mobile: only save when textarea loses focus
-                this.noteTextarea.addEventListener('blur', async () => {
-                    await this.saveFixedNote(this.noteText);
-                });
-            } else {
-                // Desktop: save on every input with debounce
-                const debouncedSave = debounce(async () => {
-                    await this.saveFixedNote(this.noteText);
-                }, 500, true);
-
-                this.noteTextarea.addEventListener('input', () => {
-                    debouncedSave();
-                });
-            }
+            editor.addEventListener('blur', () => this.flushScratchpadSave());
 
             // Synchronize scroll position between textarea and highlighter.
             this.noteTextarea.addEventListener('scroll', () => {
@@ -3735,6 +3723,7 @@ export class PeriodMonthView extends ItemView {
      * event listeners for file changes and auto-reloading.
      */
     async onOpen() {
+        this.scratchpadClosed = false;
         // --- Load all initial data ---
         await this.buildCreatedNotesMap();
         await this.buildModifiedNotesMap();
@@ -3784,19 +3773,14 @@ export class PeriodMonthView extends ItemView {
         };
 
 
-        // Trigger the poll
+        // Load the note before task polling can render an editable scratchpad.
+        await this.reloadScratchpad(true);
+        this.render();
         pollForTasks();
 
-        // Correctly load and parse the scratchpad content on initial open
-        // FIX: Default to empty string if loadNote returns null (e.g., no file configured)
-        const fullContent = (await this.loadNote()) || "";
-
-        const { frontmatter, body } = this.getScratchpadParts(fullContent);
-        this.scratchpadFrontmatter = frontmatter;
-        this.noteText = body;
-
-        this.render();
-
+        this.registerDomEvent(document, 'visibilitychange', () => {
+            if (document.hidden) this.flushScratchpadSave();
+        });
         this.setupReorderMode();
         this.registerTodoistExternalTaskRefresh();
         this.registerDomEvent(document, 'keydown', this.handleKeyDown.bind(this));
@@ -3822,29 +3806,9 @@ export class PeriodMonthView extends ItemView {
                         return; // Pause refresh if typing or if mobile keyboard is open
                     }
 
-                    const latestFullContent = (await this.loadNote()) || "";
-                    const currentFullContent = this.scratchpadFrontmatter + this.noteText;
-
-                    if (latestFullContent !== currentFullContent) {
-                        const {
-                            frontmatter,
-                            body
-                        } = this.getScratchpadParts(latestFullContent);
-                        this.scratchpadFrontmatter = frontmatter;
-                        this.noteText = body;
-
-                        if (this.noteTextarea) {
-                            this.noteTextarea.value = this.noteText;
-                        }
-                        if (this.isScratchpadPreview) {
-                            this.renderScratchpadContent();
-                        }
-
-                        this.updateScratchpadSearchCount();
-                        this.updateScratchpadHighlights();
-                    }
+                    await this.reloadScratchpad();
                 } finally {
-                    scheduleScratchpadReload();
+                    if (!this.scratchpadClosed) scheduleScratchpadReload();
                 }
             }, intervalMs);
         };
@@ -4276,11 +4240,8 @@ export class PeriodMonthView extends ItemView {
         await this.buildWeeklyNotesCache();
         await this.buildHeatmapFileCache();
 
-        // Re-load the note from the file and re-process it based on the new setting
-        const fullContent = await this.loadNote();
-        const { frontmatter, body } = this.getScratchpadParts(fullContent);
-        this.scratchpadFrontmatter = frontmatter;
-        this.noteText = body;
+        await this.flushScratchpadSave();
+        await this.reloadScratchpad(true);
 
         // Now, trigger the main render function, which will use the updated content
         this.render();
@@ -4352,15 +4313,7 @@ export class PeriodMonthView extends ItemView {
         switch (this.activeTab) {
             case 'scratch':
                 if (file?.path === this.plugin.settings.fixedNoteFile) {
-                    const fullContent = await this.loadNote();
-                    const { frontmatter, body } = this.getScratchpadParts(fullContent);
-                    this.scratchpadFrontmatter = frontmatter;
-                    this.noteText = body;
-                    if (this.noteTextarea && this.noteTextarea.value !== this.noteText) {
-                        const cursorPos = this.noteTextarea.selectionStart;
-                        this.noteTextarea.value = this.noteText;
-                        this.noteTextarea.selectionStart = this.noteTextarea.selectionEnd = cursorPos;
-                    }
+                    await this.reloadScratchpad();
                 }
                 break;
             case 'notes':
@@ -5256,7 +5209,7 @@ export class PeriodMonthView extends ItemView {
      * Adds a new task to the scratchpad note using the format defined in settings.
      */
     async addNewTaskToScratchpad() {
-        if (this.isScratchpadPreview || !this.noteTextarea) {
+        if (this.isScratchpadPreview || !this.noteTextarea || this.noteTextarea.disabled) {
             return;
         }
 
@@ -5284,8 +5237,8 @@ export class PeriodMonthView extends ItemView {
         ta.focus();
 
         // 5. Save the new content immediately
-        this.noteText = newText;
-        await this.saveFixedNote(this.noteText);
+        this.queueScratchpadSave(newText);
+        await this.flushScratchpadSave();
         this.updateScratchpadSearchCount();
         this.updateScratchpadHighlights();
 
@@ -6072,8 +6025,8 @@ export class PeriodMonthView extends ItemView {
         }
 
         const cutoff = moment().subtract(settings.assetsLookbackDays, 'days');
-        const ignoreFolders = settings.assetIgnoreFolders.map(f => f.toLowerCase().endsWith('/') ? f.toLowerCase() : f.toLowerCase() + '/');
-        const hiddenTypes = settings.hiddenAssetTypes.split(',').map(ext => ext.trim().toLowerCase()).filter(ext => ext.length > 0);
+        const ignoreFolders = (settings.assetTabIgnoreFolders || []).map(f => f.toLowerCase().endsWith('/') ? f.toLowerCase() : f.toLowerCase() + '/');
+        const hiddenTypes = (settings.hiddenAssetTypes || '').split(',').map(ext => ext.trim().toLowerCase()).filter(ext => ext.length > 0);
 
         const allAssets = this.app.vault.getFiles().filter(file => {
             if (file.path.toLowerCase().endsWith('.md') || hiddenTypes.includes(file.extension.toLowerCase())) return false;
@@ -6616,7 +6569,9 @@ export class PeriodMonthView extends ItemView {
         });
     }
 
-    async onclose() {
+    async onClose() {
+        this.scratchpadClosed = true;
+        const saving = this.flushScratchpadSave();
         this.clearTodoistModalCloseWatcher();
         this.taskProvider?.unload();
         this.assetObserver?.disconnect();
@@ -6639,6 +6594,7 @@ export class PeriodMonthView extends ItemView {
             this.popupEl.remove();
             this.popupEl = null;
         }
+        await saving;
     }
 
     /**
@@ -14069,22 +14025,51 @@ export class PeriodMonthView extends ItemView {
         }
     }
 
-    /**
-     * Saves text content to the scratchpad note file.
-     * @param {string} text The text to save.
-     */
-    async saveFixedNote(text) { // 'text' is the body content from the textarea
-        const path = this.plugin.settings.fixedNoteFile;
-        if (!path) return; // Safety check
+    queueScratchpadSave(text) {
+        this.noteText = text;
+        this.scratchpadRevision++;
+        const path = this.scratchpadPath;
+        if (!path) return;
 
+        this.pendingScratchpadSave = { path, content: this.scratchpadFrontmatter + text };
+        window.clearTimeout(this.scratchpadSaveTimeout);
+        this.scratchpadSaveTimeout = window.setTimeout(() => this.flushScratchpadSave(), 500);
+    }
+
+    async flushScratchpadSave() {
+        window.clearTimeout(this.scratchpadSaveTimeout);
+        if (this.scratchpadWrite) return this.scratchpadWrite;
+        if (!this.pendingScratchpadSave) return;
+
+        // Keep the draft protected until the latest write has actually finished.
+        this.scratchpadWrite = this.writeScratchpadDrafts();
+        try {
+            await this.scratchpadWrite;
+        } finally {
+            this.scratchpadWrite = null;
+        }
+    }
+
+    async writeScratchpadDrafts() {
+        while (this.pendingScratchpadSave) {
+            const draft = this.pendingScratchpadSave;
+            try {
+                await this.saveFixedNote(draft.path, draft.content);
+            } catch (error) {
+                console.error('Could not save scratchpad', error);
+                new Notice('Scratchpad save failed. Copy your edits before closing the view.');
+                return;
+            }
+            if (this.pendingScratchpadSave === draft) this.pendingScratchpadSave = null;
+        }
+    }
+
+    async saveFixedNote(path, contentToSave) {
         const folderPath = path.substring(0, path.lastIndexOf('/'));
 
         if (folderPath && !this.app.vault.getAbstractFileByPath(folderPath)) {
             await this.app.vault.createFolder(folderPath).catch(err => console.error("Error creating folder:", err));
         }
-
-        // Combine the stored frontmatter with the current body text
-        const contentToSave = this.scratchpadFrontmatter + text;
 
         let file = this.app.vault.getAbstractFileByPath(path);
         if (!file) {
@@ -14094,28 +14079,45 @@ export class PeriodMonthView extends ItemView {
         }
     }
 
-    /**
-     * Loads the content of the scratchpad note file.
-     * @returns {Promise<string>} The content of the note, or an empty string if it doesn't exist.
-     */
-    async loadNote() {
-
+    async reloadScratchpad(beforeRender = false) {
         const path = this.plugin.settings.fixedNoteFile;
-        if (!path) return null;
+        const blocked = () => this.scratchpadClosed || this.pendingScratchpadSave ||
+            (this.noteTextarea && document.activeElement === this.noteTextarea);
+        if (blocked()) return;
 
-
-        const file = this.app.vault.getAbstractFileByPath(path);
+        // A later read or keystroke invalidates this read, even if its save
+        // finishes before the vault returns the old file contents.
+        const revision = ++this.scratchpadRevision;
+        const file = path && this.app.vault.getAbstractFileByPath(path);
+        let content = '';
         if (file instanceof TFile) {
             try {
-                // Safely attempt to read the file
-                return await this.app.vault.read(file);
+                content = await this.app.vault.read(file);
             } catch (error) {
-                console.warn(`[Calendar Plugin] Could not read scratchpad file at ${path}:`, error);
-                // Return empty string or null to fail gracefully instead of crashing
-                return "";
+                console.warn('Could not read scratchpad', error);
+                return;
             }
+        } else if (path && path === this.scratchpadPath) {
+            // A file may briefly disappear during sync.
+            return;
         }
-        return null;
+
+        if (blocked() || revision !== this.scratchpadRevision || path !== this.plugin.settings.fixedNoteFile) return;
+        this.scratchpadPath = path;
+        if (this.noteTextarea?.disabled) {
+            this.noteTextarea.disabled = false;
+            this.noteTextarea.placeholder = '';
+        }
+        const { frontmatter, body } = this.getScratchpadParts(content);
+        this.scratchpadFrontmatter = frontmatter;
+        if (body === this.noteText) return;
+        this.noteText = body;
+        if (beforeRender) return;
+
+        if (this.noteTextarea) this.noteTextarea.value = body;
+        if (this.isScratchpadPreview) this.renderScratchpadContent();
+        this.updateScratchpadSearchCount();
+        this.updateScratchpadHighlights();
     }
 
     /**
