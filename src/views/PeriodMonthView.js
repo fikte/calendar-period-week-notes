@@ -13,6 +13,7 @@ import {
 } from 'obsidian';
 
 // External libraries
+import { vaultPath, ensureNoteFolders } from '../utils/notePaths.js';
 import ICAL from 'ical.js';
 import moment from 'moment';
 
@@ -1854,8 +1855,8 @@ export class PeriodMonthView extends ItemView {
     async buildWeeklyNotesCache() {
         if (!this.plugin.settings.enableWeeklyNotes) return;
         this.existingWeeklyNotes.clear();
-        const folderPath = this.plugin.settings.weeklyNoteFolder;
-        const folder = this.app.vault.getAbstractFileByPath(folderPath);
+        const folderPath = vaultPath(this.plugin.settings.weeklyNoteFolder);
+        const folder = folderPath ? this.app.vault.getAbstractFileByPath(folderPath) : this.app.vault.getRoot();
         if (folder instanceof TFolder) {
             for (const file of folder.children) {
                 if (file instanceof TFile && file.extension === 'md') {
@@ -2026,7 +2027,7 @@ export class PeriodMonthView extends ItemView {
             return replacements[match] !== undefined ? replacements[match] : match;
         });
 
-        const path = `${weeklyNoteFolder}/${fileName}.md`;
+        const path = vaultPath(weeklyNoteFolder, fileName + ".md");
         const file = this.app.vault.getAbstractFileByPath(path);
 
         if (file) {
@@ -2041,10 +2042,7 @@ export class PeriodMonthView extends ItemView {
                     const templateFile = this.app.vault.getAbstractFileByPath(weeklyNoteTemplate);
                     if (templateFile instanceof TFile) fileContent = await this.app.vault.read(templateFile);
 
-                    if (!this.app.vault.getAbstractFileByPath(weeklyNoteFolder)) {
-                        await this.app.vault.createFolder(weeklyNoteFolder);
-                    }
-
+                    await ensureNoteFolders(this.app.vault, path);
                     const newFile = await this.app.vault.create(path, fileContent);
                     await this.buildWeeklyNotesCache();
                     this.renderCalendar();
@@ -2063,16 +2061,7 @@ export class PeriodMonthView extends ItemView {
         const month = dateForMonth.getMonth();
         const firstDayOfMonth = new Date(year, month, 1);
 
-        // --- 1. SETTINGS SYNC ---
-        // Try to get settings from the Core Daily Notes plugin first for accuracy
-        let folder = settings.dailyNotesFolder || "";
-        let format = settings.dailyNoteDateFormat || "YYYY-MM-DD";
-
-        const dailyNotesPlugin = this.app.internalPlugins.plugins['daily-notes'];
-        if (dailyNotesPlugin && dailyNotesPlugin.enabled) {
-            folder = dailyNotesPlugin.instance.options.folder || folder;
-            format = dailyNotesPlugin.instance.options.format || format;
-        }
+        const { folder, format } = this.getCoreDailyNotesConfig();
 
         // --- 2. BUILD PATH CACHE (Fixed) ---
         // Store full paths instead of basenames to handle subfolders
@@ -2149,7 +2138,7 @@ export class PeriodMonthView extends ItemView {
                 //console.log("Checking weekly note existence for:", expectedFileName);
 
 
-                const expectedPath = `${settings.weeklyNoteFolder}/${expectedFileName}.md`;
+                const expectedPath = vaultPath(settings.weeklyNoteFolder, expectedFileName + ".md");
                 weeklyNoteExists = this.existingWeeklyNotes.has(expectedPath);
 
 
@@ -2272,13 +2261,7 @@ export class PeriodMonthView extends ItemView {
                 const modifiedFiles = this.modifiedNotesMap.get(dateKey) || [];
                 const assetsCreated = this.assetCreationMap.get(dateKey) || [];
 
-                // --- 3. PATH MATCHING LOGIC (Using Regex instead of external function) ---
-                const dailyNoteFormatted = formatDate(dayDate, format);
-
-                // Manually normalize: Join, replace // with /, remove leading /
-                let rawPath = (folder ? folder + "/" : "") + dailyNoteFormatted + ".md";
-                let expectedDailyPath = rawPath.replace(/\/+/g, '/');
-                if (expectedDailyPath.startsWith('/')) expectedDailyPath = expectedDailyPath.substring(1);
+                const expectedDailyPath = vaultPath(folder, formatDate(dayDate, format) + ".md");
 
                 // Check if the specific file path exists
                 const dailyNoteExists = existingFilePaths.has(expectedDailyPath);
@@ -3036,7 +3019,7 @@ export class PeriodMonthView extends ItemView {
             return false;
         }
         // A file is considered a weekly note if it's inside the specified folder.
-        return file.parent?.path === this.plugin.settings.weeklyNoteFolder;
+        return file.parent?.path === (vaultPath(this.plugin.settings.weeklyNoteFolder) || '/');
     }
 
     /**
@@ -3175,20 +3158,14 @@ export class PeriodMonthView extends ItemView {
     }
 
     getCoreDailyNotesConfig() {
-        // Fallback to your plugin settings
-        let folder = this.plugin.settings.dailyNotesFolder || "";
-        let format = this.plugin.settings.dailyNoteDateFormat || "YYYY-MM-DD";
-
-        // Prefer core Daily Notes plugin config if enabled
-        const dailyNotesPlugin = this.app.internalPlugins?.plugins?.['daily-notes'];
-        if (dailyNotesPlugin?.enabled && dailyNotesPlugin?.instance?.options) {
-            folder = dailyNotesPlugin.instance.options.folder ?? folder;
-            format = dailyNotesPlugin.instance.options.format ?? format;
-        }
-
-        // Normalize folder: no trailing slash, no leading slash
-        folder = (folder || "").replace(/\/+$/g, "").replace(/^\/+/g, "");
-        return { folder, format };
+        const settings = this.plugin.settings;
+        const daily = this.app.internalPlugins?.plugins?.['daily-notes'];
+        const options = daily?.enabled ? daily.instance?.options : null;
+        return {
+            folder: vaultPath(options?.folder ?? settings.dailyNotesFolder),
+            format: options?.format || settings.dailyNoteDateFormat || "YYYY-MM-DD",
+            template: options?.template || settings.dailyNoteTemplatePath
+        };
     }
 
     getDailyNoteMomentFromFile(file) {
@@ -5065,7 +5042,7 @@ export class PeriodMonthView extends ItemView {
     isPathIgnored(filePath, settingKey = 'otherNoteIgnoreFolders') {
         // Normalize folder paths to end with a slash for consistent matching.
         const ignoreFolders = (this.plugin.settings[settingKey] || []).map(f => f.toLowerCase().endsWith('/') ? f.toLowerCase() : f.toLowerCase() + '/');
-        const dailyNoteFolder = this.plugin.settings.dailyNotesFolder;
+        const dailyNoteFolder = this.getCoreDailyNotesConfig().folder;
         const filePathLower = filePath.toLowerCase();
 
         // Always ignore files inside the daily notes folder for "other note" calculations.
@@ -14125,30 +14102,9 @@ export class PeriodMonthView extends ItemView {
      * @param {Date} date The date for the daily note.
      */
     async openDailyNote(date) {
-        // 1. Get Core Daily Notes settings (Fallback to plugin settings)
-        let coreSettings = {};
-        try {
-            const internalDailyNotes = this.app.internalPlugins.plugins['daily-notes'];
-            if (internalDailyNotes && internalDailyNotes.enabled) {
-                coreSettings = internalDailyNotes.instance.options;
-            }
-        } catch (e) {
-            console.error("Failed to retrieve Core Daily Notes settings", e);
-        }
-
-        // Use Core settings if defined, otherwise use Plugin settings
-        const dailyNotesFolder = coreSettings.folder !== undefined ? coreSettings.folder : this.plugin.settings.dailyNotesFolder;
-        const dailyNoteDateFormat = coreSettings.format || this.plugin.settings.dailyNoteDateFormat;
-        const dailyNoteTemplatePath = coreSettings.template || this.plugin.settings.dailyNoteTemplatePath;
-
-        // Open action is specific to your plugin (keep as is)
+        const { folder, format, template: dailyNoteTemplatePath } = this.getCoreDailyNotesConfig();
         const dailyNoteOpenAction = this.plugin.settings.dailyNoteOpenAction;
-
-        // 2. Construct the filename and path using the correct format
-        const filename = formatDate(date, dailyNoteDateFormat);
-        // Ensure we don't end up with double slashes if folder is empty
-        const rawPath = dailyNotesFolder ? `${dailyNotesFolder}/${filename}.md` : `${filename}.md`;
-        const path = rawPath.replace(/\/+/g, '/');
+        const path = vaultPath(folder, formatDate(date, format) + ".md");
 
         // 3. Check if file exists
         let file = this.app.vault.getAbstractFileByPath(path);
@@ -14162,21 +14118,7 @@ export class PeriodMonthView extends ItemView {
         // --- File does NOT exist, proceed with creation ---
         const createNote = async (includeEvents = false) => {
 
-            // 4. FIX: Ensure all parent folders exist (Recursive Creation)
-            // This handles paths like "Areas/Daily Notes/2026/01"
-            if (path.includes("/")) {
-                const folderPath = path.substring(0, path.lastIndexOf("/"));
-                const folders = folderPath.split("/");
-                let currentBuildPath = "";
-
-                for (const folder of folders) {
-                    currentBuildPath = currentBuildPath === "" ? folder : `${currentBuildPath}/${folder}`;
-                    const existingFolder = this.app.vault.getAbstractFileByPath(currentBuildPath);
-                    if (!existingFolder) {
-                        await this.app.vault.createFolder(currentBuildPath);
-                    }
-                }
-            }
+            await ensureNoteFolders(this.app.vault, path);
 
             // 5. Load template content
             let templateContent = "";
